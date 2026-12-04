@@ -119,24 +119,47 @@ async def debug_env():
 templates = Jinja2Templates(directory="templates")
 
 # ==================== Auth Dependency & Login ====================
+import login_limiter
+import secrets as _secrets
+# Never matches anything; only used to spend the same PBKDF2 time on
+# unknown emails as on real ones.
+_DUMMY_PASSWORD_HASH = hash_password(_secrets.token_hex(16))
+
+
 @app.post("/api/auth/login")
 async def auth_login(request: Request):
     body = await request.json()
-    email = body.get("email", "").strip().lower()
-    password = body.get("password", "")
+    if not isinstance(body, dict):
+        raise HTTPException(400, "Email and password required")
+    email = str(body.get("email") or "").strip().lower()
+    password = str(body.get("password") or "")
     if not email or not password:
         raise HTTPException(400, "Email and password required")
-    
+    if len(email) > 254 or len(password) > 1024:
+        raise HTTPException(400, "Email or password too long")
+
+    # Throttle before touching the password, counted per email in Firestore
+    # so it holds across instances and parallel requests (see login_limiter).
+    allowed, retry_after = login_limiter.reserve_attempt(db, email)
+    if not allowed:
+        minutes = max(1, (retry_after + 59) // 60)
+        raise HTTPException(
+            429,
+            f"Too many login attempts. Try again in {minutes} minute{'s' if minutes != 1 else ''}.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
     res = supabase.table("authorized_users").select("*").eq("email", email).execute()
-    if not res.data:
-        raise HTTPException(401, "Invalid email or password")
-    
-    user_data = res.data[0]
+    user_data = res.data[0] if res.data else None
     # An account with no password hash must not be usable: previously this
     # skipped the check entirely, so any password logged into such an account.
-    pwd_hash = user_data.get("password_hash")
-    if not pwd_hash or not verify_password(password, pwd_hash):
+    pwd_hash = (user_data or {}).get("password_hash")
+    # Always run one PBKDF2 check, against a throwaway hash when there is no
+    # real one, so response time does not reveal which emails exist.
+    password_ok = verify_password(password, pwd_hash or _DUMMY_PASSWORD_HASH)
+    if not user_data or not pwd_hash or not password_ok:
         raise HTTPException(401, "Invalid email or password")
+    login_limiter.clear(db, email)
 
     try:
         token = create_access_token({
