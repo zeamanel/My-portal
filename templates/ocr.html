@@ -405,7 +405,9 @@
                 const formData = new FormData();
                 formData.append('file', file);
                 formData.append('country', country);
-                formData.append('category', category);
+                // The endpoint's field is "folder"; sending "category" made
+                // every upload from this page fail with 422.
+                formData.append('folder', category);
                 try {
                     const resp = await fetch("/api/ocr/upload", {
                         method: "POST",

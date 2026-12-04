@@ -11,6 +11,9 @@ from google import genai
 from google.genai import types
 import httpx
 from dotenv import load_dotenv
+# Every URL fetched on a caller's behalf goes through net_safety: public
+# https hosts only, no redirects, size-capped.
+from net_safety import UnsafeURL, fetch_public_bytes
 from pydantic import BaseModel
 from typing import List
 
@@ -188,13 +191,9 @@ async def call_llm(model_name: str, system_prompt: str, user_prompt: str, image_
         client = genai.Client(api_key=GEMINI_API_KEY, http_options={"api_version": _gemini_api_version(model_name)})
         parts = [system_prompt + "\n\n" + user_prompt]
         if image_url:
-            # download image
-            async with httpx.AsyncClient() as http:
-                resp = await http.get(image_url, timeout=30)
-                resp.raise_for_status()
-                img_bytes = resp.content
-                mime = resp.headers.get("content-type", "image/jpeg")
-                parts.append(types.Part.from_bytes(data=img_bytes, mime_type=mime))
+            # download image (public https only, size-capped, image/* only)
+            img_bytes, mime = await fetch_public_bytes(image_url, content_type_prefix="image/")
+            parts.append(types.Part.from_bytes(data=img_bytes, mime_type=mime))
         elif image_base64:
             # decode base64
             import base64
@@ -260,6 +259,8 @@ async def run_agent(request: Request, user=Depends(get_current_user)):
     try:
         analysis = await call_llm(model, system_prompt, user_prompt, image_url=image_url, temperature=agent.get("temperature", 0.7))
         return {"analysis": analysis}
+    except UnsafeURL as e:
+        raise HTTPException(400, f"Image URL refused: {e}")
     except Exception as e:
         raise HTTPException(500, f"LLM error: {str(e)}")
 
@@ -1037,14 +1038,32 @@ async def upload_image(
     """Upload an image to oda-brain bucket (compressed) and return public URL."""
     if not supabase:
         raise HTTPException(500, "Supabase not configured")
+    # country/folder become the storage path and are shown to every user of
+    # the OCR page, so only allow plain names (this is how markup got into
+    # folder names). Bounds on the numbers stop crashes such as max_width=0.
+    if not re.fullmatch(r"[A-Z]{2}", country or ""):
+        raise HTTPException(400, "country must be a two-letter code such as ET")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 _-]{0,49}", folder or ""):
+        raise HTTPException(400, "folder may contain letters, digits, spaces, '-' and '_' (max 50)")
+    if not 100 <= max_width <= 4000:
+        raise HTTPException(400, "max_width must be between 100 and 4000")
+    if not 0.1 <= quality <= 1.0:
+        raise HTTPException(400, "quality must be between 0.1 and 1.0")
     # Validate file type
-    if not file.content_type.startswith("image/"):
+    if not (file.content_type or "").startswith("image/"):
         raise HTTPException(400, "Only image files allowed")
     # Read and compress image
-    from PIL import Image
+    from PIL import Image, UnidentifiedImageError
     import io
     contents = await file.read()
-    img = Image.open(io.BytesIO(contents))
+    try:
+        img = Image.open(io.BytesIO(contents))
+    except (UnidentifiedImageError, OSError):
+        raise HTTPException(400, "File is not a readable image")
+    # Refuse huge dimensions before decoding: a small file can declare
+    # enormous dimensions and exhaust the instance's memory.
+    if img.width * img.height > 40_000_000:
+        raise HTTPException(400, "Image is too large (max 40 megapixels)")
     # Resize if needed
     if img.width > max_width:
         ratio = max_width / img.width
@@ -1099,12 +1118,8 @@ async def analyze_images(request: Request, user=Depends(get_current_user)):
             from google import genai
             from google.genai import types
             client = genai.Client(api_key=GEMINI_API_KEY, http_options={"api_version": _gemini_api_version(model)})
-            # Download image
-            async with httpx.AsyncClient() as http:
-                resp = await http.get(url, timeout=30)
-                resp.raise_for_status()
-                img_bytes = resp.content
-                mime = resp.headers.get("content-type", "image/jpeg")
+            # Download image (public https only, size-capped, image/* only)
+            img_bytes, mime = await fetch_public_bytes(url, content_type_prefix="image/")
             parts = [types.Part.from_bytes(data=img_bytes, mime_type=mime)]
             response = await client.aio.models.generate_content(
                 model=model,
@@ -1188,11 +1203,7 @@ async def analyze_single_image(request: Request, user=Depends(get_current_user))
         from google import genai
         from google.genai import types
         client = genai.Client(api_key=GEMINI_API_KEY, http_options={"api_version": _gemini_api_version(model)})
-        async with httpx.AsyncClient() as http:
-            resp = await http.get(image_url, timeout=30)
-            resp.raise_for_status()
-            img_bytes = resp.content
-            mime = resp.headers.get("content-type", "image/jpeg")
+        img_bytes, mime = await fetch_public_bytes(image_url, content_type_prefix="image/")
         parts = [types.Part.from_bytes(data=img_bytes, mime_type=mime)]
         response = await client.aio.models.generate_content(
             model=model,
@@ -1236,6 +1247,8 @@ async def analyze_single_image(request: Request, user=Depends(get_current_user))
             "folder": folder,
             "image_url": image_url
         }
+    except UnsafeURL as e:
+        raise HTTPException(400, f"Image URL refused: {e}")
     except Exception as e:
         raise HTTPException(500, str(e))
 
