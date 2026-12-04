@@ -714,39 +714,39 @@ async def admin_delete_user(user_id: str, admin=Depends(admin_required)):
 # ==================== Page Routes ====================
 @app.get("/", response_class=HTMLResponse)
 async def home(request: Request):
-    return templates.TemplateResponse("login.html", {"request": request})
+    return templates.TemplateResponse(request, "login.html")
 
 @app.get("/context-builder")
 async def context_builder_page(request: Request):
-    return templates.TemplateResponse("context_builder.html", {"request": request})
+    return templates.TemplateResponse(request, "context_builder.html")
 
 @app.get("/ocr")
 async def ocr_page(request: Request):
-    return templates.TemplateResponse("ocr.html", {"request": request})
+    return templates.TemplateResponse(request, "ocr.html")
 
 @app.get("/ugc-analysis")
 async def ugc_page(request: Request):
-    return templates.TemplateResponse("ugc_analysis.html", {"request": request})
+    return templates.TemplateResponse(request, "ugc_analysis.html")
 
 @app.get("/template-factory")
 async def template_factory_page(request: Request):
-    return templates.TemplateResponse("template_factory.html", {"request": request})
+    return templates.TemplateResponse(request, "template_factory.html")
 
 @app.get("/admin/agents")
 async def admin_agents_page(request: Request):
-    return templates.TemplateResponse("admin_agents.html", {"request": request})
+    return templates.TemplateResponse(request, "admin_agents.html")
 
 @app.get("/admin/users")
 async def admin_users_page(request: Request):
-    return templates.TemplateResponse("admin_users.html", {"request": request})
+    return templates.TemplateResponse(request, "admin_users.html")
 
 @app.get("/gallery")
 async def gallery_page(request: Request):
-    return templates.TemplateResponse("gallery.html", {"request": request})
+    return templates.TemplateResponse(request, "gallery.html")
 
 @app.get("/payments")
 async def payments_dashboard_page(request: Request):
-    return templates.TemplateResponse("payments_dashboard.html", {"request": request})
+    return templates.TemplateResponse(request, "payments_dashboard.html")
 
 # ==================== Central Chapa Payment Gateway ====================
 import datetime
