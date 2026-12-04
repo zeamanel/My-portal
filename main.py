@@ -307,6 +307,43 @@ async def next_image(user=Depends(get_current_user)):
     return {"image": img}
 
 # ==================== Template Factory Endpoints ====================
+MEDIA_TYPES = ("Image", "Video", "Audio")
+
+
+def _parse_idea_list(ai_text: str, max_ideas: int = 20) -> List[Dict[str, str]]:
+    """Extract a JSON array of template ideas from LLM output, never executing it.
+
+    Tolerates markdown code fences around the JSON. Drops entries that are not
+    objects or have no title, and clamps field lengths.
+    """
+    text = re.sub(r'```(?:json)?\s*', '', ai_text or '').replace('```', '')
+    match = re.search(r'\[[\s\S]*\]', text)
+    if not match:
+        raise ValueError("No JSON array found in AI response")
+    try:
+        parsed = json.loads(match.group())
+    except json.JSONDecodeError as e:
+        raise ValueError(f"AI response was not valid JSON: {e.msg}")
+    if not isinstance(parsed, list):
+        raise ValueError("AI response was not a JSON array")
+    ideas = []
+    for item in parsed[:max_ideas]:
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or "").strip()[:200]
+        if not title:
+            continue
+        media = str(item.get("media_type") or "Image").strip().capitalize()
+        ideas.append({
+            "title": title,
+            "description": str(item.get("description") or "").strip()[:2000],
+            "media_type": media if media in MEDIA_TYPES else "Image",
+        })
+    if not ideas:
+        raise ValueError("AI response contained no usable ideas")
+    return ideas
+
+
 @app.post("/api/template/stage1")
 async def stage1_generate_ideas(request: Request, user=Depends(get_current_user)):
     body = {}
@@ -319,18 +356,16 @@ async def stage1_generate_ideas(request: Request, user=Depends(get_current_user)
     model = body.get("model") or "gemini-3.1-flash-lite-preview"
     try:
         ai_text = await call_llm(model, system, user_prompt, temperature=0.8)
-        # extract JSON
-        match = re.search(r'\[[\s\S]*\]', ai_text)
-        if not match:
-            raise ValueError("No JSON array found")
-        ideas = eval(match.group())
+        # Parse as JSON only. This used eval(), which executed whatever the
+        # model returned as Python on the server; any worker picks the model.
+        ideas = _parse_idea_list(ai_text)
         for idea in ideas:
             supabase.table("template_idea").insert({
                 "stage": "raw",
-                "title": idea.get("title"),
-                "description": idea.get("description"),
-                "prompt_template": idea.get("description"),
-                "media_type": idea.get("media_type", "Image"),
+                "title": idea["title"],
+                "description": idea["description"],
+                "prompt_template": idea["description"],
+                "media_type": idea["media_type"],
                 "raw_input_analysis": {"source": "ai_generation"}
             }).execute()
         return {"count": len(ideas)}
