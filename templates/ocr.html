@@ -289,6 +289,12 @@
     </div>
 
     <script>
+        // Page state. The Firestore migration (ff95909) removed these along
+        // with the old Supabase client, so Scan Bucket failed with
+        // "selectedUrls is not defined".
+        let images = [];
+        let selectedUrls = new Set();
+
         async function getToken() {
             const token = localStorage.getItem('portal_token');
             if (!token) {
@@ -302,7 +308,7 @@
             const logDiv = document.getElementById('logContainer');
             const time = new Date().toLocaleTimeString();
             const color = type === 'error' ? '#f87171' : (type === 'success' ? '#4ade80' : '#67e8f9');
-            logDiv.innerHTML += `<div><span style="color:#94a3b8">[${time}]</span> <span style="color:${color}">${msg}</span></div>`;
+            logDiv.innerHTML += `<div><span style="color:#94a3b8">[${time}]</span> <span style="color:${color}">${escapeHtml(msg)}</span></div>`;
             logDiv.scrollTop = logDiv.scrollHeight;
         }
         function clearLogs() { document.getElementById('logContainer').innerHTML = ''; }
@@ -347,16 +353,28 @@
                 const isSelected = selectedUrls.has(img.url);
                 const card = document.createElement('div');
                 card.className = `image-card ${isSelected ? 'selected' : ''}`;
+                // Bucket paths come from upload form fields (any worker), so
+                // nothing from `img` goes into markup unescaped or into a JS
+                // string; handlers are closures and the background is set
+                // through the CSSOM.
                 card.innerHTML = `
-                <div class="image-preview" style="background-image:url('${img.url}')" onclick="toggleSelect('${img.url}')">
-                    <div class="image-select-overlay ${isSelected ? 'checked' : ''}" onclick="event.stopPropagation(); toggleSelect('${img.url}')"></div>
+                <div class="image-preview">
+                    <div class="image-select-overlay ${isSelected ? 'checked' : ''}"></div>
                 </div>
                 <div class="image-info">
                     <strong>${escapeHtml(img.name)}</strong><br>
-                    <small>${img.country_code}/${img.folder}</small>
-                    ${img.processed ? '<span style="color:#10b981;">✓ Processed</span>' : '<button class="btn btn-primary btn-sm" onclick="analyzeSingle(\'' + img.url + '\')">Process</button>'}
+                    <small>${escapeHtml(img.country_code)}/${escapeHtml(img.folder)}</small>
+                    ${img.processed ? '<span style="color:#10b981;">✓ Processed</span>' : '<button class="btn btn-primary btn-sm" data-role="process">Process</button>'}
                 </div>
             `;
+                const preview = card.querySelector('.image-preview');
+                preview.style.backgroundImage = cssUrl(img.url);
+                preview.addEventListener('click', () => toggleSelect(img.url));
+                card.querySelector('.image-select-overlay').addEventListener('click', ev => {
+                    ev.stopPropagation();
+                    toggleSelect(img.url);
+                });
+                card.querySelector('[data-role=process]')?.addEventListener('click', () => analyzeSingle(img.url));
                 grid.appendChild(card);
             }
             updateUI();
@@ -427,7 +445,7 @@
                     resultsContainer.innerHTML += `<div class="result-card"><strong>${escapeHtml(url.split('/').pop())}</strong><pre>${escapeHtml(data.description)}</pre>${data.saved ? '✓ Saved' : ''}</div>`;
                     log(`Analyzed ${url.split('/').pop()}`, 'success');
                 } catch (e) {
-                    resultsContainer.innerHTML += `<div class="result-card"><strong>${escapeHtml(url.split('/').pop())}</strong> Error: ${e.message}</div>`;
+                    resultsContainer.innerHTML += `<div class="result-card"><strong>${escapeHtml(url.split('/').pop())}</strong> Error: ${escapeHtml(e.message)}</div>`;
                     log(`Error on ${url}: ${e.message}`, 'error');
                 }
                 done++;
@@ -470,12 +488,23 @@
             select.value = name;
             input.value = '';
         }
-        function escapeHtml(str) { return str.replace(/[&<>]/g, function (m) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;' }[m]; }); }
+        // Escapes quotes too: values also land inside attributes.
+        function escapeHtml(str) {
+            return String(str ?? '').replace(/[&<>"']/g, m => (
+                { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m]
+            ));
+        }
+        // A CSS url("...") value with quotes, backslashes and newlines escaped,
+        // so a stored URL cannot break out of the declaration.
+        function cssUrl(url) {
+            return 'url("' + String(url ?? '').replace(/["\\\n\r]/g, c => '\\' + c.charCodeAt(0).toString(16) + ' ') + '")';
+        }
 
         // Check authentication on load
-        window.onload = async () => {
-            const { data: { session } } = await supabase.auth.getSession();
-            if (!session) window.location.href = '/';
+        // Uses the portal token like the rest of this page; the old
+        // supabase.auth check threw ReferenceError after the migration.
+        window.onload = () => {
+            if (!localStorage.getItem('portal_token')) window.location.href = '/';
             else log("Authenticated", 'success');
         };
     </script>

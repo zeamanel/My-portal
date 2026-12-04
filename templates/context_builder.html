@@ -37,12 +37,18 @@
         renderAgents();
     }
 
+    function esc(value) {
+        return String(value ?? '').replace(/[&<>"']/g, c => (
+            { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]
+        ));
+    }
+
     function renderAgents() {
         const container = document.getElementById('agentsList');
         container.innerHTML = agentsList.map(agent => `
-            <div class="agent-card ${currentAgent?.slug === agent.slug ? 'selected' : ''}" data-slug="${agent.slug}">
-                <strong>${agent.display_name}</strong><br>
-                <small>${agent.model_name}</small>
+            <div class="agent-card ${currentAgent?.slug === agent.slug ? 'selected' : ''}" data-slug="${esc(agent.slug)}">
+                <strong>${esc(agent.display_name)}</strong><br>
+                <small>${esc(agent.model_name)}</small>
             </div>
         `).join('');
         document.querySelectorAll('.agent-card').forEach(card => {
@@ -80,7 +86,11 @@
             })
         });
         const data = await resp.json();
-        document.getElementById('aiOutput').innerHTML = `<pre>${data.analysis}</pre>`;
+        // The analysis is LLM output about an image anyone can supply; text
+        // in the image can steer it into emitting markup. Insert as text.
+        const pre = document.createElement('pre');
+        pre.textContent = data.analysis ?? data.detail ?? '';
+        document.getElementById('aiOutput').replaceChildren(pre);
     };
 
     document.getElementById('saveBtn').onclick = async () => {
