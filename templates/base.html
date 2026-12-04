@@ -5,6 +5,34 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Odaflux Portal</title>
+    <script>
+        // Auth bridge. Defined in <head> so it exists before page scripts in
+        // the content block run: context_builder.html calls
+        // supabaseClient on load, and when this sat at the end of <body> it
+        // threw "supabaseClient is not defined" and the page never loaded.
+        window.getAuthToken = function() {
+            return localStorage.getItem('portal_token');
+        };
+
+        window.supabaseClient = {
+            auth: {
+                getSession: async function() {
+                    const token = localStorage.getItem('portal_token');
+                    return { data: { session: token ? { access_token: token } : null } };
+                },
+                signOut: async function() {
+                    localStorage.removeItem('portal_token');
+                    localStorage.removeItem('portal_user');
+                    window.location.href = '/';
+                }
+            }
+        };
+
+        // Enforce auth check on protected views
+        if (!window.getAuthToken()) {
+            window.location.href = '/';
+        }
+    </script>
 
     <style>
         * {
@@ -141,30 +169,6 @@
         {% block content %}{% endblock %}
     </div>
     <script>
-        // Supabase Compatibility Auth Bridge (Powered by Native Google Cloud / JWT)
-        window.getAuthToken = function() {
-            return localStorage.getItem('portal_token');
-        };
-
-        window.supabaseClient = {
-            auth: {
-                getSession: async function() {
-                    const token = localStorage.getItem('portal_token');
-                    return { data: { session: token ? { access_token: token } : null } };
-                },
-                signOut: async function() {
-                    localStorage.removeItem('portal_token');
-                    localStorage.removeItem('portal_user');
-                    window.location.href = '/';
-                }
-            }
-        };
-
-        // Enforce auth check on protected views
-        if (!window.getAuthToken()) {
-            window.location.href = '/';
-        }
-
         document.getElementById('logoutBtn')?.addEventListener('click', async (e) => {
             e.preventDefault();
             await window.supabaseClient.auth.signOut();

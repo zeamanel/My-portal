@@ -11,6 +11,9 @@ from google import genai
 from google.genai import types
 import httpx
 from dotenv import load_dotenv
+# Every URL fetched on a caller's behalf goes through net_safety: public
+# https hosts only, no redirects, size-capped.
+from net_safety import UnsafeURL, fetch_public_bytes
 from pydantic import BaseModel
 from typing import List
 
@@ -116,29 +119,57 @@ async def debug_env():
 templates = Jinja2Templates(directory="templates")
 
 # ==================== Auth Dependency & Login ====================
+import login_limiter
+import secrets as _secrets
+# Never matches anything; only used to spend the same PBKDF2 time on
+# unknown emails as on real ones.
+_DUMMY_PASSWORD_HASH = hash_password(_secrets.token_hex(16))
+
+
 @app.post("/api/auth/login")
 async def auth_login(request: Request):
     body = await request.json()
-    email = body.get("email", "").strip().lower()
-    password = body.get("password", "")
+    if not isinstance(body, dict):
+        raise HTTPException(400, "Email and password required")
+    email = str(body.get("email") or "").strip().lower()
+    password = str(body.get("password") or "")
     if not email or not password:
         raise HTTPException(400, "Email and password required")
-    
+    if len(email) > 254 or len(password) > 1024:
+        raise HTTPException(400, "Email or password too long")
+
+    # Throttle before touching the password, counted per email in Firestore
+    # so it holds across instances and parallel requests (see login_limiter).
+    allowed, retry_after = login_limiter.reserve_attempt(db, email)
+    if not allowed:
+        minutes = max(1, (retry_after + 59) // 60)
+        raise HTTPException(
+            429,
+            f"Too many login attempts. Try again in {minutes} minute{'s' if minutes != 1 else ''}.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
     res = supabase.table("authorized_users").select("*").eq("email", email).execute()
-    if not res.data:
+    user_data = res.data[0] if res.data else None
+    # An account with no password hash must not be usable: previously this
+    # skipped the check entirely, so any password logged into such an account.
+    pwd_hash = (user_data or {}).get("password_hash")
+    # Always run one PBKDF2 check, against a throwaway hash when there is no
+    # real one, so response time does not reveal which emails exist.
+    password_ok = verify_password(password, pwd_hash or _DUMMY_PASSWORD_HASH)
+    if not user_data or not pwd_hash or not password_ok:
         raise HTTPException(401, "Invalid email or password")
-    
-    user_data = res.data[0]
-    pwd_hash = user_data.get("password_hash")
-    if pwd_hash:
-        if not verify_password(password, pwd_hash):
-            raise HTTPException(401, "Invalid email or password")
-    
-    token = create_access_token({
-        "sub": email,
-        "id": user_data.get("id"),
-        "role": user_data.get("role", "worker")
-    })
+    login_limiter.clear(db, email)
+
+    try:
+        token = create_access_token({
+            "sub": email,
+            "id": user_data.get("id"),
+            "role": user_data.get("role", "worker")
+        })
+    except RuntimeError as e:
+        # JWT_SECRET unset: refuse clearly rather than sign with a known key.
+        raise HTTPException(503, str(e))
     return {
         "access_token": token,
         "token_type": "bearer",
@@ -183,13 +214,9 @@ async def call_llm(model_name: str, system_prompt: str, user_prompt: str, image_
         client = genai.Client(api_key=GEMINI_API_KEY, http_options={"api_version": _gemini_api_version(model_name)})
         parts = [system_prompt + "\n\n" + user_prompt]
         if image_url:
-            # download image
-            async with httpx.AsyncClient() as http:
-                resp = await http.get(image_url, timeout=30)
-                resp.raise_for_status()
-                img_bytes = resp.content
-                mime = resp.headers.get("content-type", "image/jpeg")
-                parts.append(types.Part.from_bytes(data=img_bytes, mime_type=mime))
+            # download image (public https only, size-capped, image/* only)
+            img_bytes, mime = await fetch_public_bytes(image_url, content_type_prefix="image/")
+            parts.append(types.Part.from_bytes(data=img_bytes, mime_type=mime))
         elif image_base64:
             # decode base64
             import base64
@@ -255,6 +282,8 @@ async def run_agent(request: Request, user=Depends(get_current_user)):
     try:
         analysis = await call_llm(model, system_prompt, user_prompt, image_url=image_url, temperature=agent.get("temperature", 0.7))
         return {"analysis": analysis}
+    except UnsafeURL as e:
+        raise HTTPException(400, f"Image URL refused: {e}")
     except Exception as e:
         raise HTTPException(500, f"LLM error: {str(e)}")
 
@@ -302,6 +331,43 @@ async def next_image(user=Depends(get_current_user)):
     return {"image": img}
 
 # ==================== Template Factory Endpoints ====================
+MEDIA_TYPES = ("Image", "Video", "Audio")
+
+
+def _parse_idea_list(ai_text: str, max_ideas: int = 20) -> List[Dict[str, str]]:
+    """Extract a JSON array of template ideas from LLM output, never executing it.
+
+    Tolerates markdown code fences around the JSON. Drops entries that are not
+    objects or have no title, and clamps field lengths.
+    """
+    text = re.sub(r'```(?:json)?\s*', '', ai_text or '').replace('```', '')
+    match = re.search(r'\[[\s\S]*\]', text)
+    if not match:
+        raise ValueError("No JSON array found in AI response")
+    try:
+        parsed = json.loads(match.group())
+    except json.JSONDecodeError as e:
+        raise ValueError(f"AI response was not valid JSON: {e.msg}")
+    if not isinstance(parsed, list):
+        raise ValueError("AI response was not a JSON array")
+    ideas = []
+    for item in parsed[:max_ideas]:
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or "").strip()[:200]
+        if not title:
+            continue
+        media = str(item.get("media_type") or "Image").strip().capitalize()
+        ideas.append({
+            "title": title,
+            "description": str(item.get("description") or "").strip()[:2000],
+            "media_type": media if media in MEDIA_TYPES else "Image",
+        })
+    if not ideas:
+        raise ValueError("AI response contained no usable ideas")
+    return ideas
+
+
 @app.post("/api/template/stage1")
 async def stage1_generate_ideas(request: Request, user=Depends(get_current_user)):
     body = {}
@@ -314,18 +380,16 @@ async def stage1_generate_ideas(request: Request, user=Depends(get_current_user)
     model = body.get("model") or "gemini-3.1-flash-lite-preview"
     try:
         ai_text = await call_llm(model, system, user_prompt, temperature=0.8)
-        # extract JSON
-        match = re.search(r'\[[\s\S]*\]', ai_text)
-        if not match:
-            raise ValueError("No JSON array found")
-        ideas = eval(match.group())
+        # Parse as JSON only. This used eval(), which executed whatever the
+        # model returned as Python on the server; any worker picks the model.
+        ideas = _parse_idea_list(ai_text)
         for idea in ideas:
             supabase.table("template_idea").insert({
                 "stage": "raw",
-                "title": idea.get("title"),
-                "description": idea.get("description"),
-                "prompt_template": idea.get("description"),
-                "media_type": idea.get("media_type", "Image"),
+                "title": idea["title"],
+                "description": idea["description"],
+                "prompt_template": idea["description"],
+                "media_type": idea["media_type"],
                 "raw_input_analysis": {"source": "ai_generation"}
             }).execute()
         return {"count": len(ideas)}
@@ -658,8 +722,11 @@ async def admin_create_user(request: Request, admin=Depends(admin_required)):
     data["email"] = data["email"].strip().lower()
     if "role" not in data:
         data["role"] = "worker"
-    if "password" in data and data["password"]:
-        data["password_hash"] = hash_password(data.pop("password"))
+    # Never store a plaintext password, even an empty one. A user created
+    # without a password cannot log in until one is set.
+    password = data.pop("password", None)
+    if password:
+        data["password_hash"] = hash_password(password)
     res = supabase.table("authorized_users").insert(data).execute()
     return {"user": res.data[0]}
 
@@ -671,47 +738,77 @@ async def admin_delete_user(user_id: str, admin=Depends(admin_required)):
 # ==================== Page Routes ====================
 @app.get("/", response_class=HTMLResponse)
 async def home(request: Request):
-    return templates.TemplateResponse("login.html", {"request": request})
+    return templates.TemplateResponse(request, "login.html")
 
 @app.get("/context-builder")
 async def context_builder_page(request: Request):
-    return templates.TemplateResponse("context_builder.html", {"request": request})
+    return templates.TemplateResponse(request, "context_builder.html")
 
 @app.get("/ocr")
 async def ocr_page(request: Request):
-    return templates.TemplateResponse("ocr.html", {"request": request})
+    return templates.TemplateResponse(request, "ocr.html")
 
 @app.get("/ugc-analysis")
 async def ugc_page(request: Request):
-    return templates.TemplateResponse("ugc_analysis.html", {"request": request})
+    return templates.TemplateResponse(request, "ugc_analysis.html")
 
 @app.get("/template-factory")
 async def template_factory_page(request: Request):
-    return templates.TemplateResponse("template_factory.html", {"request": request})
+    return templates.TemplateResponse(request, "template_factory.html")
 
 @app.get("/admin/agents")
 async def admin_agents_page(request: Request):
-    return templates.TemplateResponse("admin_agents.html", {"request": request})
+    return templates.TemplateResponse(request, "admin_agents.html")
 
 @app.get("/admin/users")
 async def admin_users_page(request: Request):
-    return templates.TemplateResponse("admin_users.html", {"request": request})
+    return templates.TemplateResponse(request, "admin_users.html")
 
 @app.get("/gallery")
 async def gallery_page(request: Request):
-    return templates.TemplateResponse("gallery.html", {"request": request})
+    return templates.TemplateResponse(request, "gallery.html")
 
 @app.get("/payments")
 async def payments_dashboard_page(request: Request):
-    return templates.TemplateResponse("payments_dashboard.html", {"request": request})
+    return templates.TemplateResponse(request, "payments_dashboard.html")
 
 # ==================== Central Chapa Payment Gateway ====================
+import datetime
 import payment_gateway
+from payment_gateway import GatewayError
+from fastapi import Query
+# Was used below (FieldFilter) but never imported, so filtering transactions
+# by app_id raised NameError.
+from google.cloud import firestore
+
+# Keyless calls to the legacy /api/v1/chapa/initiate route used to be accepted
+# and attributed to whatever `meta.platform` said. They are now refused. Set
+# this to "true" only as a short bridge while a platform is updated to send its
+# X-App-Key; even then the platform must be a registered, active app.
+LEGACY_INITIATE_ALLOW_KEYLESS = os.getenv("LEGACY_INITIATE_ALLOW_KEYLESS", "").lower() == "true"
+
+
+def _gateway_http_error(e: Exception) -> HTTPException:
+    if isinstance(e, GatewayError):
+        return HTTPException(e.status_code, e.message)
+    return HTTPException(500, str(e))
+
+
+def _require_amount(body: dict) -> float:
+    raw = body.get("amount_etb") or body.get("amount")
+    try:
+        amount = float(raw)
+    except (TypeError, ValueError):
+        raise HTTPException(400, "Valid amount_etb required")
+    if amount <= 0:
+        raise HTTPException(400, "Valid amount_etb required")
+    return amount
+
 
 @app.post("/api/v1/payments/initiate")
 async def gateway_initiate_payment(request: Request):
     """
-    Central Payment Initiation endpoint for all 4 webapps.
+    Central Payment Initiation endpoint for all registered webapps.
     Authenticates via header: X-App-Key
     """
     api_key = request.headers.get("X-App-Key", "").strip()
@@ -720,16 +817,14 @@ async def gateway_initiate_payment(request: Request):
         raise HTTPException(401, "Invalid or missing X-App-Key header")
     if not app_info.get("is_active", True):
         raise HTTPException(403, "Client application is disabled")
-    
+
     body = await request.json()
-    amount_etb = body.get("amount_etb") or body.get("amount")
-    if not amount_etb or float(amount_etb) <= 0:
-        raise HTTPException(400, "Valid amount_etb required")
-    
+    amount_etb = _require_amount(body)
+
     try:
-        result = await payment_gateway.initiate_payment(
+        return await payment_gateway.initiate_payment(
             app_id=app_info["app_id"],
-            amount_etb=float(amount_etb),
+            amount_etb=amount_etb,
             currency=body.get("currency", "ETB"),
             tx_ref=body.get("tx_ref"),
             user_id=body.get("user_id"),
@@ -741,9 +836,8 @@ async def gateway_initiate_payment(request: Request):
             return_url=body.get("return_url"),
             metadata=body.get("metadata") or body.get("meta")
         )
-        return result
     except Exception as e:
-        raise HTTPException(500, str(e))
+        raise _gateway_http_error(e)
 
 @app.api_route("/api/v1/payments/verify/{tx_ref}", methods=["GET", "POST"])
 async def gateway_verify_payment(tx_ref: str):
@@ -751,32 +845,36 @@ async def gateway_verify_payment(tx_ref: str):
     try:
         return await payment_gateway.verify_payment(tx_ref)
     except Exception as e:
-        raise HTTPException(500, str(e))
+        raise _gateway_http_error(e)
 
 # Backwards compatibility routes for existing callers (Musa AI, Ethiogram, etc.)
 @app.post("/api/v1/chapa/initiate")
 async def chapa_initiate_legacy(request: Request):
-    """Drop-in compatible initiate route for existing webapps."""
+    """Drop-in compatible initiate route for existing webapps. Requires X-App-Key."""
     api_key = request.headers.get("X-App-Key", "").strip()
-    app_info = payment_gateway.get_app_by_key(api_key)
+    app_info = payment_gateway.get_app_by_key(api_key) if api_key else None
     body = await request.json()
-    
-    # Infer app if key not sent
-    if app_info:
-        app_id = app_info["app_id"]
-    else:
-        meta = body.get("meta", {})
-        platform = meta.get("platform") if isinstance(meta, dict) else None
-        app_id = platform or "musa-ai"
-    
-    amount_etb = body.get("amount_etb") or body.get("amount")
-    if not amount_etb:
-        raise HTTPException(400, "amount_etb required")
-    
+
+    if api_key and not app_info:
+        raise HTTPException(401, "Invalid X-App-Key header")
+
+    if not app_info:
+        if not LEGACY_INITIATE_ALLOW_KEYLESS:
+            raise HTTPException(401, "Missing X-App-Key header")
+        meta = body.get("meta") if isinstance(body.get("meta"), dict) else {}
+        app_info = payment_gateway.get_app(meta.get("platform") or "")
+        if not app_info:
+            raise HTTPException(400, "meta.platform must name a registered app")
+
+    if not app_info.get("is_active", True):
+        raise HTTPException(403, "Client application is disabled")
+
+    amount_etb = _require_amount(body)
+
     try:
-        result = await payment_gateway.initiate_payment(
-            app_id=app_id,
-            amount_etb=float(amount_etb),
+        return await payment_gateway.initiate_payment(
+            app_id=app_info["app_id"],
+            amount_etb=amount_etb,
             currency="ETB",
             tx_ref=body.get("tx_ref"),
             user_id=body.get("user_id"),
@@ -788,63 +886,55 @@ async def chapa_initiate_legacy(request: Request):
             return_url=body.get("return_url"),
             metadata=body.get("meta")
         )
-        return result
     except Exception as e:
-        raise HTTPException(500, str(e))
+        raise _gateway_http_error(e)
 
 @app.api_route("/api/v1/chapa/verify/{tx_ref}", methods=["GET", "POST"])
 async def chapa_verify_legacy(tx_ref: str):
     """Drop-in compatible verify route."""
-    return await payment_gateway.verify_payment(tx_ref)
+    try:
+        return await payment_gateway.verify_payment(tx_ref)
+    except Exception as e:
+        raise _gateway_http_error(e)
 
 @app.post("/api/v1/payments/webhook")
 @app.post("/api/v1/chapa/webhook")
 async def gateway_webhook(request: Request):
-    """Chapa Webhook receiver: marks transaction completed & forwards event to client app."""
+    """Chapa webhook receiver.
+
+    The signature is checked over the raw body, and the payment's status is
+    re-read from Chapa's verify API, so the request body is never trusted to
+    mark a payment completed.
+    """
+    raw_body = await request.body()
     try:
-        payload = await request.json()
-    except Exception:
-        raise HTTPException(400, "Invalid JSON payload")
-    
-    signature = request.headers.get("x-chapa-signature")
-    try:
-        return await payment_gateway.handle_chapa_webhook(payload, signature=signature)
-    except Exception as e:
-        raise HTTPException(400, str(e))
+        return await payment_gateway.handle_chapa_webhook(raw_body, request.headers)
+    except GatewayError as e:
+        raise HTTPException(e.status_code, e.message)
 
 # ==================== Admin Payments API ====================
 @app.get("/api/admin/payments/stats")
-async def admin_payment_stats(admin=Depends(admin_required)):
-    transactions = list(db.collection("payment_transactions").stream())
-    total_etb = 0.0
-    completed = 0
-    pending = 0
-    failed = 0
-    for doc in transactions:
-        t = doc.to_dict()
-        amt = float(t.get("amount_etb", 0) or 0)
-        st = t.get("status", "pending")
-        if st == "completed":
-            total_etb += amt
-            completed += 1
-        elif st == "failed":
-            failed += 1
-        else:
-            pending += 1
-    
-    total = len(transactions)
-    success_rate = f"{(completed / total * 100):.1f}%" if total > 0 else "100%"
-    apps = payment_gateway.list_client_apps()
-    
-    return {
-        "total_volume_etb": total_etb,
-        "total_transactions": total,
-        "completed_count": completed,
-        "pending_count": pending,
-        "failed_count": failed,
-        "success_rate": success_rate,
-        "apps_count": len(apps)
-    }
+async def admin_payment_stats(
+    days: Optional[int] = Query(None, ge=1, le=3650),
+    admin=Depends(admin_required),
+):
+    """Overall and per-platform payment totals.
+
+    `days` limits the window to the last N days by created_at; omit it for all
+    time (the original behaviour).
+    """
+    query = db.collection("payment_transactions")
+    if days:
+        cutoff = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=days)).isoformat()
+        query = query.where(filter=firestore.FieldFilter("created_at", ">=", cutoff))
+    # Only the fields the totals need, not whole documents.
+    docs = query.select(["app_id", "status", "amount_etb"]).stream()
+    stats = payment_gateway.compute_payment_stats(
+        (d.to_dict() or {} for d in docs),
+        payment_gateway.list_client_apps(),
+    )
+    stats["window_days"] = days
+    return stats
 
 @app.get("/api/admin/payments/transactions")
 async def admin_list_transactions(app_id: Optional[str] = None, limit: int = 50, admin=Depends(admin_required)):
@@ -863,30 +953,46 @@ async def admin_get_apps(admin=Depends(admin_required)):
 
 @app.post("/api/admin/payments/apps")
 async def admin_register_app(request: Request, admin=Depends(admin_required)):
+    """Register a new business. Returns its generated X-App-Key and webhook secret."""
     body = await request.json()
-    name = body.get("name")
-    if not name:
-        raise HTTPException(400, "App name required")
-    app_data = payment_gateway.register_client_app(
-        name=name,
-        app_id=body.get("app_id"),
-        webhook_url=body.get("webhook_url", ""),
-        description=body.get("description", "")
-    )
+    if not isinstance(body, dict):
+        raise HTTPException(400, "JSON object required")
+    try:
+        app_data = payment_gateway.register_client_app(
+            name=str(body.get("name") or ""),
+            app_id=str(body.get("app_id") or ""),
+            webhook_url=str(body.get("webhook_url") or ""),
+            description=str(body.get("description") or ""),
+        )
+    except Exception as e:
+        raise _gateway_http_error(e)
     return {"app": app_data}
+
+@app.post("/api/admin/payments/apps/{app_id}/rotate")
+async def admin_rotate_app_credentials(app_id: str, admin=Depends(admin_required)):
+    """Issue a new X-App-Key and webhook secret. The old ones stop working immediately."""
+    try:
+        return payment_gateway.rotate_app_credentials(app_id)
+    except Exception as e:
+        raise _gateway_http_error(e)
 
 @app.post("/api/admin/payments/test-checkout")
 async def admin_test_checkout(request: Request, admin=Depends(admin_required)):
     body = await request.json()
+    app_id = body.get("app_id", "musa-ai")
+    if not payment_gateway.get_app(app_id):
+        raise HTTPException(400, f"Unknown app_id: {app_id}")
     try:
         return await payment_gateway.initiate_payment(
-            app_id=body.get("app_id", "musa-ai"),
-            amount_etb=float(body.get("amount_etb", 100)),
+            app_id=app_id,
+            amount_etb=_require_amount(body) if (body.get("amount_etb") or body.get("amount")) else 100.0,
             user_id=body.get("user_id", "admin-test"),
             email=body.get("email", "customer@odaflux.com")
         )
+    except HTTPException:
+        raise
     except Exception as e:
-        raise HTTPException(500, str(e))
+        raise _gateway_http_error(e)
 
 
 # ==================== static files (optional) ====================
@@ -955,14 +1061,32 @@ async def upload_image(
     """Upload an image to oda-brain bucket (compressed) and return public URL."""
     if not supabase:
         raise HTTPException(500, "Supabase not configured")
+    # country/folder become the storage path and are shown to every user of
+    # the OCR page, so only allow plain names (this is how markup got into
+    # folder names). Bounds on the numbers stop crashes such as max_width=0.
+    if not re.fullmatch(r"[A-Z]{2}", country or ""):
+        raise HTTPException(400, "country must be a two-letter code such as ET")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 _-]{0,49}", folder or ""):
+        raise HTTPException(400, "folder may contain letters, digits, spaces, '-' and '_' (max 50)")
+    if not 100 <= max_width <= 4000:
+        raise HTTPException(400, "max_width must be between 100 and 4000")
+    if not 0.1 <= quality <= 1.0:
+        raise HTTPException(400, "quality must be between 0.1 and 1.0")
     # Validate file type
-    if not file.content_type.startswith("image/"):
+    if not (file.content_type or "").startswith("image/"):
         raise HTTPException(400, "Only image files allowed")
     # Read and compress image
-    from PIL import Image
+    from PIL import Image, UnidentifiedImageError
     import io
     contents = await file.read()
-    img = Image.open(io.BytesIO(contents))
+    try:
+        img = Image.open(io.BytesIO(contents))
+    except (UnidentifiedImageError, OSError):
+        raise HTTPException(400, "File is not a readable image")
+    # Refuse huge dimensions before decoding: a small file can declare
+    # enormous dimensions and exhaust the instance's memory.
+    if img.width * img.height > 40_000_000:
+        raise HTTPException(400, "Image is too large (max 40 megapixels)")
     # Resize if needed
     if img.width > max_width:
         ratio = max_width / img.width
@@ -1017,12 +1141,8 @@ async def analyze_images(request: Request, user=Depends(get_current_user)):
             from google import genai
             from google.genai import types
             client = genai.Client(api_key=GEMINI_API_KEY, http_options={"api_version": _gemini_api_version(model)})
-            # Download image
-            async with httpx.AsyncClient() as http:
-                resp = await http.get(url, timeout=30)
-                resp.raise_for_status()
-                img_bytes = resp.content
-                mime = resp.headers.get("content-type", "image/jpeg")
+            # Download image (public https only, size-capped, image/* only)
+            img_bytes, mime = await fetch_public_bytes(url, content_type_prefix="image/")
             parts = [types.Part.from_bytes(data=img_bytes, mime_type=mime)]
             response = await client.aio.models.generate_content(
                 model=model,
@@ -1106,11 +1226,7 @@ async def analyze_single_image(request: Request, user=Depends(get_current_user))
         from google import genai
         from google.genai import types
         client = genai.Client(api_key=GEMINI_API_KEY, http_options={"api_version": _gemini_api_version(model)})
-        async with httpx.AsyncClient() as http:
-            resp = await http.get(image_url, timeout=30)
-            resp.raise_for_status()
-            img_bytes = resp.content
-            mime = resp.headers.get("content-type", "image/jpeg")
+        img_bytes, mime = await fetch_public_bytes(image_url, content_type_prefix="image/")
         parts = [types.Part.from_bytes(data=img_bytes, mime_type=mime)]
         response = await client.aio.models.generate_content(
             model=model,
@@ -1154,6 +1270,8 @@ async def analyze_single_image(request: Request, user=Depends(get_current_user))
             "folder": folder,
             "image_url": image_url
         }
+    except UnsafeURL as e:
+        raise HTTPException(400, f"Image URL refused: {e}")
     except Exception as e:
         raise HTTPException(500, str(e))
 
@@ -1203,15 +1321,21 @@ async def get_gallery_images(
     }
 
 # ==================== Brochure Generation (API Key Protected) ====================
-from jinja2 import Template as JinjaTemplate
-try:
-    from weasyprint import HTML
-except (ImportError, OSError):
-    HTML = None
+# Rendering goes through brochure_render, which escapes generated copy and
+# stops WeasyPrint from reading local files (see that module's docstring).
+from brochure_render import brochure_pdf
+import hmac
 import uuid
 import os
 
 BROCHURE_API_KEY = os.getenv("BROCHURE_API_KEY", "")
+
+
+def _key_matches(presented: Optional[str], expected: str) -> bool:
+    """Constant-time key check; an unset expected key never matches."""
+    if not presented or not expected:
+        return False
+    return hmac.compare_digest(presented.encode(), expected.encode())
 
 @app.post("/api/brochure/generate")
 async def generate_brochure(request: Request):
@@ -1221,7 +1345,7 @@ async def generate_brochure(request: Request):
     """
     # Validate API key
     api_key = request.headers.get("X-API-Key")
-    if not api_key or api_key != BROCHURE_API_KEY:
+    if not _key_matches(api_key, BROCHURE_API_KEY):
         raise HTTPException(status_code=401, detail="Invalid or missing API key")
     
     body = await request.json()
@@ -1293,21 +1417,17 @@ async def generate_brochure(request: Request):
             except Exception as e:
                 print(f"Image generation failed: {e}")
     
-    # 4. Render HTML
-    html_content = JinjaTemplate(template["html_template"]).render(
-        title=topic,
-        image_url=image_url or "",
-        css=template.get("css", ""),
-        headline=content_data.get("headline"),
-        tagline=content_data.get("tagline"),
-        intro=content_data.get("intro_paragraph"),
-        features=content_data.get("features", []),
-        cta=content_data.get("cta_text")
-    )
-    
-    # 5. Convert to PDF
+    # 4-5. Render HTML (escaped) and convert to PDF (restricted fetcher)
     try:
-        pdf_bytes = HTML(string=html_content).write_pdf()
+        pdf_bytes = brochure_pdf(template["html_template"], template.get("css", ""), {
+            "title": topic,
+            "image_url": image_url or "",
+            "headline": content_data.get("headline"),
+            "tagline": content_data.get("tagline"),
+            "intro": content_data.get("intro_paragraph"),
+            "features": content_data.get("features", []),
+            "cta": content_data.get("cta_text"),
+        })
     except Exception as e:
         raise HTTPException(500, f"PDF generation failed: {str(e)}")
     
@@ -1344,7 +1464,7 @@ INTERNAL_BROCHURE_KEY = os.getenv("INTERNAL_BROCHURE_KEY", "")
 async def generate_brochure_internal(request: Request):
     # Validate internal key
     internal_key = request.headers.get("X-Internal-Key")
-    if not internal_key or internal_key != INTERNAL_BROCHURE_KEY:
+    if not _key_matches(internal_key, INTERNAL_BROCHURE_KEY):
         raise HTTPException(401, "Invalid internal key")
     
     user_id = request.headers.get("X-User-Id")
@@ -1423,17 +1543,17 @@ async def generate_brochure_internal(request: Request):
             except Exception as e:
                 print(f"Image generation failed: {e}")
     
-    # Render HTML
+    # Render HTML (escaped) and convert to PDF (restricted fetcher). Generated
+    # fields come first so they cannot override title or image_url.
     render_vars = {
+        **content_data,   # all fields from the dynamic model
         "title": topic,
         "image_url": image_url or "",
-        "css": template.get("css", ""),
-        **content_data   # all fields from the dynamic model
     }
-    html_content = JinjaTemplate(template["html_template"]).render(**render_vars)
-    
-    # Convert to PDF
-    pdf_bytes = HTML(string=html_content).write_pdf()
+    try:
+        pdf_bytes = brochure_pdf(template["html_template"], template.get("css", ""), render_vars)
+    except Exception as e:
+        raise HTTPException(500, f"PDF generation failed: {str(e)}")
     
     # Upload to Supabase Storage under user-specific folder
     bucket = supabase.storage.from_("brochures")
