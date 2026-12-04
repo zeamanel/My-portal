@@ -1250,15 +1250,21 @@ async def get_gallery_images(
     }
 
 # ==================== Brochure Generation (API Key Protected) ====================
-from jinja2 import Template as JinjaTemplate
-try:
-    from weasyprint import HTML
-except (ImportError, OSError):
-    HTML = None
+# Rendering goes through brochure_render, which escapes generated copy and
+# stops WeasyPrint from reading local files (see that module's docstring).
+from brochure_render import brochure_pdf
+import hmac
 import uuid
 import os
 
 BROCHURE_API_KEY = os.getenv("BROCHURE_API_KEY", "")
+
+
+def _key_matches(presented: Optional[str], expected: str) -> bool:
+    """Constant-time key check; an unset expected key never matches."""
+    if not presented or not expected:
+        return False
+    return hmac.compare_digest(presented.encode(), expected.encode())
 
 @app.post("/api/brochure/generate")
 async def generate_brochure(request: Request):
@@ -1268,7 +1274,7 @@ async def generate_brochure(request: Request):
     """
     # Validate API key
     api_key = request.headers.get("X-API-Key")
-    if not api_key or api_key != BROCHURE_API_KEY:
+    if not _key_matches(api_key, BROCHURE_API_KEY):
         raise HTTPException(status_code=401, detail="Invalid or missing API key")
     
     body = await request.json()
@@ -1340,21 +1346,17 @@ async def generate_brochure(request: Request):
             except Exception as e:
                 print(f"Image generation failed: {e}")
     
-    # 4. Render HTML
-    html_content = JinjaTemplate(template["html_template"]).render(
-        title=topic,
-        image_url=image_url or "",
-        css=template.get("css", ""),
-        headline=content_data.get("headline"),
-        tagline=content_data.get("tagline"),
-        intro=content_data.get("intro_paragraph"),
-        features=content_data.get("features", []),
-        cta=content_data.get("cta_text")
-    )
-    
-    # 5. Convert to PDF
+    # 4-5. Render HTML (escaped) and convert to PDF (restricted fetcher)
     try:
-        pdf_bytes = HTML(string=html_content).write_pdf()
+        pdf_bytes = brochure_pdf(template["html_template"], template.get("css", ""), {
+            "title": topic,
+            "image_url": image_url or "",
+            "headline": content_data.get("headline"),
+            "tagline": content_data.get("tagline"),
+            "intro": content_data.get("intro_paragraph"),
+            "features": content_data.get("features", []),
+            "cta": content_data.get("cta_text"),
+        })
     except Exception as e:
         raise HTTPException(500, f"PDF generation failed: {str(e)}")
     
@@ -1391,7 +1393,7 @@ INTERNAL_BROCHURE_KEY = os.getenv("INTERNAL_BROCHURE_KEY", "")
 async def generate_brochure_internal(request: Request):
     # Validate internal key
     internal_key = request.headers.get("X-Internal-Key")
-    if not internal_key or internal_key != INTERNAL_BROCHURE_KEY:
+    if not _key_matches(internal_key, INTERNAL_BROCHURE_KEY):
         raise HTTPException(401, "Invalid internal key")
     
     user_id = request.headers.get("X-User-Id")
@@ -1470,17 +1472,17 @@ async def generate_brochure_internal(request: Request):
             except Exception as e:
                 print(f"Image generation failed: {e}")
     
-    # Render HTML
+    # Render HTML (escaped) and convert to PDF (restricted fetcher). Generated
+    # fields come first so they cannot override title or image_url.
     render_vars = {
+        **content_data,   # all fields from the dynamic model
         "title": topic,
         "image_url": image_url or "",
-        "css": template.get("css", ""),
-        **content_data   # all fields from the dynamic model
     }
-    html_content = JinjaTemplate(template["html_template"]).render(**render_vars)
-    
-    # Convert to PDF
-    pdf_bytes = HTML(string=html_content).write_pdf()
+    try:
+        pdf_bytes = brochure_pdf(template["html_template"], template.get("css", ""), render_vars)
+    except Exception as e:
+        raise HTTPException(500, f"PDF generation failed: {str(e)}")
     
     # Upload to Supabase Storage under user-specific folder
     bucket = supabase.storage.from_("brochures")
