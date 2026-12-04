@@ -8,7 +8,7 @@ import logging
 import datetime
 import secrets
 from typing import Optional, Dict, Any, List, Iterable, Tuple
-from urllib.parse import urlparse
+from urllib.parse import urlparse, quote
 import httpx
 from google.cloud import firestore
 from google.api_core.exceptions import AlreadyExists
@@ -27,7 +27,10 @@ CHAPA_WEBHOOK_SECRET = "" if _webhook_secret_env == "1234567890" else _webhook_s
 CHAPA_API_URL = "https://api.chapa.co/v1"
 MY_PORTAL_PUBLIC_URL = os.getenv("PUBLIC_URL", "https://my-portal-1045664496839.us-central1.run.app")
 
-TX_REF_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
+# Must start with a letter or digit: "." and ".." are invalid Firestore IDs,
+# and ".." in the Chapa verify URL is a dot-segment that redirects the
+# request (made with our secret key) to a different Chapa endpoint.
+TX_REF_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
 SIGNATURE_HEADERS = ("Chapa-Signature", "x-chapa-signature")
 
 
@@ -321,7 +324,7 @@ async def fetch_chapa_verification(tx_ref: str) -> Optional[Dict[str, Any]]:
     headers = {"Authorization": f"Bearer {CHAPA_SECRET_KEY}"}
     try:
         async with httpx.AsyncClient(timeout=20.0) as client:
-            resp = await client.get(f"{CHAPA_API_URL}/transaction/verify/{tx_ref}", headers=headers)
+            resp = await client.get(f"{CHAPA_API_URL}/transaction/verify/{quote(tx_ref, safe='')}", headers=headers)
     except httpx.HTTPError as e:
         logger.error("Chapa verify request failed for %s: %s", tx_ref, e)
         return None
@@ -382,6 +385,10 @@ async def verify_payment(tx_ref: str) -> Dict[str, Any]:
     Verify payment status for a transaction.
     Checks Firestore and syncs directly with Chapa API if needed.
     """
+    # Public endpoint: validate before the value reaches Firestore or the
+    # Chapa API path.
+    if not isinstance(tx_ref, str) or not TX_REF_PATTERN.match(tx_ref):
+        raise GatewayError(400, "Invalid tx_ref")
     db = get_firestore_client()
     doc_ref = db.collection("payment_transactions").document(tx_ref)
     doc = doc_ref.get()
